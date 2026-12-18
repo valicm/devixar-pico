@@ -1,7 +1,11 @@
 # Raspberry Pi Pico for Devixar
 
 A [Devixar](https://devixar.com) extension for programming the Raspberry Pi
-Pico in C with the official Pico SDK:
+Pico in C with the official Pico SDK. It works with the Pico, Pico W, Pico 2
+and Pico 2 W, and with other RP2040 or RP2350 boards the SDK has a board file
+for: set yours on the `set(PICO_BOARD …)` line of the project's
+`CMakeLists.txt`.
+
 
 - **Pico: check this computer** says what's missing (cmake, the Arm
   compiler, the SDK, USB permissions) and the one command that installs it
@@ -10,9 +14,9 @@ Pico in C with the official Pico SDK:
 - **Pico: new project** makes a project in `~/pico/NAME` and opens it,
   starting from a template:
   - `blink`: the LED blinks and `printf` reaches the computer;
-  - `game`: Star Catcher from [Byte Quest](https://github.com/valicm/byte-quest), with the kit for a
-    128×64 SSD1306 screen, five buttons and a buzzer, and for the Waveshare Environment Sensor HAT
-    on the same I2C pins.
+  - `game`: Star Catcher, a catch-the-stars game, with a small kit for a
+    128×64 SSD1306 screen, five buttons and a buzzer, and for the Waveshare
+    Environment Sensor HAT on the same I2C pins.
 - Each project gets its own tasks in `.devixar/tasks.toml`:
   - **Ctrl+F9** builds;
   - **Shift+F10** builds and puts the program on the Pico. It copies the
@@ -99,7 +103,16 @@ sudo udevadm control --reload && sudo udevadm trigger
 
 ## The game template
 
-`templates/game/` is the kit from Byte Quest's `pico-kit/` folder: `kidpico.h`, `kidpico.c`,
-`envhat.h`, `envhat.c`, `sensirion_gas_index_algorithm.c/.h` (Sensirion's VOC index algorithm,
-BSD-3-Clause; its licence is at the top of both files) and `main.c`. Copy those files again when
-the kit changes there. `pico new` puts every `.c` file of the template into `add_executable`.
+`templates/game/` has the game, `main.c`, and the kit it uses:
+
+- `kidpico.h`, `kidpico.c`: a 128×64 SSD1306 screen on I2C (SDA GP4, SCL GP5),
+  buttons on GP14 to GP18 and a passive buzzer on GP20, with simple commands.
+  The wiring is at the top of `kidpico.h`.
+- `envhat.h`, `envhat.c`: the five sensors of the Waveshare Environment Sensor
+  HAT (temperature, humidity, pressure, light, UV, air quality, tilt), wired
+  to the same I2C pins through the HAT's small 4-pin header. The wiring is at
+  the top of `envhat.h`.
+- `sensirion_gas_index_algorithm.c/.h`: Sensirion's VOC index algorithm,
+  BSD-3-Clause; its licence is at the top of both files.
+
+`pico new` puts every `.c` file of the template into `add_executable`.

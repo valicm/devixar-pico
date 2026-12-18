@@ -273,7 +273,7 @@ cmd_new() {
     if [ -z "$template" ]; then
         say "What should it start with?"
         say "  1) blink: the LED blinks and printf talks to the computer"
-        say "  2) game:  Star Catcher from Byte Quest, with the screen, buttons and buzzer kit"
+        say "  2) game:  Star Catcher, with a kit for a screen, buttons, a buzzer and a sensor board"
         printf 'Choose 1 or 2 [1]: '
         read -r template || exit 1
     fi
