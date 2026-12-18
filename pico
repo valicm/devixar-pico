@@ -1,0 +1,503 @@
+#!/usr/bin/env bash
+# pico: build, flash and talk to a Raspberry Pi Pico from Devixar.
+# Part of the Devixar "pico" extension; its tasks run this script.
+#
+#   pico doctor          check this computer and say what to install
+#   pico sdk             download the Pico SDK to ~/pico/pico-sdk
+#   pico new [NAME] [blink|game]
+#                        make a project in ~/pico/NAME and open it in Devixar
+#   pico tasks           add build, flash and serial tasks to this project
+#   pico build           build the project in this folder
+#   pico flash           build, then put the program on the Pico
+#   pico serial          show what the Pico prints (printf)
+#   pico status          one line for the status bar
+#
+# PICO_SDK_PATH (default ~/pico/pico-sdk), PICO_PROJECTS (default ~/pico) and
+# PICO_DRIVE (where the Pico's drive is mounted, if not found) change defaults.
+
+set -u
+
+# The script's real folder (templates/ is next to it), following links
+# without `readlink -f`, which older macOS lacks. Works with macOS's bash 3.2.
+resolve_link() {
+    local p="$1" t
+    while [ -L "$p" ]; do
+        t="$(readlink "$p")"
+        case "$t" in /*) p="$t" ;; *) p="$(dirname "$p")/$t" ;; esac
+    done
+    printf '%s\n' "$p"
+}
+REAL_DIR="$(cd "$(dirname "$(resolve_link "${BASH_SOURCE[0]}")")" && pwd -P)"
+SDK="${PICO_SDK_PATH:-$HOME/pico/pico-sdk}"
+PROJECTS="${PICO_PROJECTS:-$HOME/pico}"
+RP_VENDOR="2e8a"
+OS="$(uname -s)"
+
+if [ -t 1 ]; then
+    GREEN=$'\e[32m' RED=$'\e[31m' YELLOW=$'\e[33m' BOLD=$'\e[1m' DIM=$'\e[2m' OFF=$'\e[0m'
+else
+    GREEN='' RED='' YELLOW='' BOLD='' DIM='' OFF=''
+fi
+ok() { printf '%s✓%s %s\n' "$GREEN" "$OFF" "$*"; }
+bad() { printf '%s✗%s %s\n' "$RED" "$OFF" "$*"; }
+warn() { printf '%s!%s %s\n' "$YELLOW" "$OFF" "$*"; }
+say() { printf '%s\n' "$*"; }
+die() { bad "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# How a task finds this script wherever Devixar keeps its extensions:
+# ~/.config/devixar on Linux, ~/Library/Application Support/devixar on macOS.
+# It runs in sh, so it works from bash, zsh or fish, on either computer.
+task_command() {
+    printf '%s' 'sh -c '\''for d in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/Library/Application Support"; do x="$d/devixar/extensions/pico/pico"; [ -x "$x" ] && exec "$x" "$@"; done; echo "Devixar has no pico extension: install it in Settings, Extensions." >&2; exit 127'\'' pico '"$1"
+}
+
+is_pico_project() { [ -f CMakeLists.txt ] && grep -q 'pico_sdk_init' CMakeLists.txt; }
+need_pico_project() {
+    is_pico_project || die "This folder is not a Pico project: its CMakeLists.txt has no pico_sdk_init(). Make one with the \"Pico: new project\" task."
+}
+
+package_manager() {
+    local pm
+    for pm in dnf apt-get pacman zypper; do
+        if have "$pm"; then echo "$pm"; return; fi
+    done
+}
+
+install_command() {
+    case "$(package_manager)" in
+        dnf) echo "sudo dnf install cmake gcc gcc-c++ git python3 pkgconf libusb1-devel arm-none-eabi-gcc-cs arm-none-eabi-gcc-cs-c++ arm-none-eabi-newlib clang-tools-extra" ;;
+        apt-get) echo "sudo apt install cmake build-essential git python3 pkg-config libusb-1.0-0-dev gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib clangd" ;;
+        pacman) echo "sudo pacman -S --needed cmake base-devel git python pkgconf libusb arm-none-eabi-gcc arm-none-eabi-newlib clang" ;;
+        zypper) echo "sudo zypper install cmake gcc gcc-c++ git python3 pkgconf libusb-1_0-devel cross-arm-none-gcc14 cross-arm-none-newlib-devel clang-tools" ;;
+        *) echo "Install cmake, git, a C compiler, libusb and the Arm GNU Toolchain (arm-none-eabi) from https://developer.arm.com/downloads/-/arm-gnu-toolchain-downloads" ;;
+    esac
+}
+
+# macOS: the Xcode Command Line Tools (the C compiler and git), then
+# Homebrew's cmake and picotool, and Arm's toolchain from Homebrew's cask
+# (it has the C library; Homebrew's arm-none-eabi-gcc formula doesn't).
+mac_install() {
+    local xcode="$1"
+    [ "$xcode" = 1 ] || say "    xcode-select --install      ${DIM}(a window opens: choose Install)${OFF}"
+    if [ -z "$(brew_prefix)" ]; then
+        say "    Homebrew, from https://brew.sh: paste its install command in Terminal, then do"
+        say "    the \"Next steps\" it prints. After that:"
+    fi
+    say "    brew install cmake picotool"
+    say "    brew install --cask gcc-arm-embedded      ${DIM}(it asks for your Mac password)${OFF}"
+}
+
+brew_prefix() {
+    if have brew; then brew --prefix 2>/dev/null; return; fi
+    local d
+    for d in /opt/homebrew /usr/local; do
+        [ -x "$d/bin/brew" ] && { echo "$d"; return; }
+    done
+}
+
+# clangd on PATH, or Homebrew's, which `brew install llvm` doesn't put there.
+find_clangd() {
+    if have clangd; then command -v clangd; return; fi
+    local p
+    p="$(brew_prefix)"
+    [ -n "$p" ] && [ -x "$p/opt/llvm/bin/clangd" ] && echo "$p/opt/llvm/bin/clangd"
+}
+
+# The Arm compiler: on PATH, in PICO_TOOLCHAIN_PATH as the SDK allows, or
+# where Arm's macOS installer puts it (/Applications/ArmGNUToolchain/VERSION;
+# the last version in name order, usually the newest).
+arm_gcc() {
+    if have arm-none-eabi-gcc; then command -v arm-none-eabi-gcc; return; fi
+    if [ -n "${PICO_TOOLCHAIN_PATH:-}" ] && [ -x "$PICO_TOOLCHAIN_PATH/bin/arm-none-eabi-gcc" ]; then
+        echo "$PICO_TOOLCHAIN_PATH/bin/arm-none-eabi-gcc"
+        return
+    fi
+    local g found=""
+    for g in /Applications/ArmGNUToolchain/*/arm-none-eabi/bin/arm-none-eabi-gcc; do
+        [ -x "$g" ] && found="$g"
+    done
+    [ -n "$found" ] && echo "$found"
+}
+
+udev_rule_command() {
+    cat <<'EOF'
+printf '%s\n' 'SUBSYSTEM=="usb", ATTRS{idVendor}=="2e8a", TAG+="uaccess"' 'SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-pico.rules && sudo udevadm control --reload && sudo udevadm trigger
+EOF
+}
+
+cmd_doctor() {
+    say "${BOLD}Checking this computer for Pico programming${OFF}"
+    local missing=0 xcode=1 nolibc=0 gcc tool
+    if [ "$OS" = Darwin ]; then
+        if xcode-select -p >/dev/null 2>&1; then ok "Xcode Command Line Tools (a C compiler for this computer, git)"
+        else bad "the Xcode Command Line Tools are missing (a C compiler for this computer, git)"; missing=1; xcode=0; fi
+    fi
+    if have cmake; then ok "cmake"; else bad "cmake is missing"; missing=1; fi
+    if [ "$xcode" = 1 ]; then
+        if have git; then ok "git"; else bad "git is missing"; missing=1; fi
+        if have cc || have gcc || have clang; then ok "a C compiler for this computer (builds the SDK's helper tools)"
+        else bad "no C compiler for this computer (cc)"; missing=1; fi
+    fi
+    gcc="$(arm_gcc)"
+    if [ -n "$gcc" ]; then
+        ok "Arm compiler: $("$gcc" -dumpversion) ($gcc)"
+        case "$("$gcc" -print-file-name=libc.a)" in
+            /*) ok "C library for the Pico (newlib)" ;;
+            *) bad "the Arm compiler has no C library (newlib)"; missing=1; nolibc=1 ;;
+        esac
+        if [ -x "${gcc%gcc}g++" ]; then ok "Arm C++ compiler"
+        else bad "the Arm C++ compiler (arm-none-eabi-g++) is missing: the SDK needs it"; missing=1; fi
+    else
+        bad "the Arm compiler (arm-none-eabi-gcc) is missing"; missing=1
+    fi
+    if [ "$OS" = Darwin ]; then
+        if have picotool; then ok "picotool (flashes a running Pico without the BOOTSEL button)"
+        else warn "no picotool: flashing works, but you'll need the BOOTSEL button each time"; fi
+    elif have pkg-config && pkg-config --exists libusb-1.0 2>/dev/null; then ok "libusb (lets picotool flash without the BOOTSEL button)"
+    else warn "no libusb headers: flashing works, but you'll need the BOOTSEL button each time"; fi
+    if [ -n "$(find_clangd)" ]; then ok "clangd (errors and completion in the editor)"
+    elif [ "$OS" = Darwin ]; then warn "no clangd: the editor won't show errors while you type. Get it with: brew install llvm"
+    else warn "no clangd: the editor won't show errors while you type"; fi
+
+    if [ -f "$SDK/pico_sdk_init.cmake" ]; then
+        ok "Pico SDK $(sdk_version) in $SDK"
+        if [ -f "$SDK/lib/tinyusb/src/tusb.h" ]; then ok "SDK's USB library (tinyusb), for printf over USB"
+        else bad "the SDK's USB library is missing: run the \"Pico: get the SDK\" task again"; fi
+    else
+        bad "no Pico SDK in $SDK: run the \"Pico: get the SDK\" task"
+    fi
+
+    if [ "$(uname -s)" = Linux ]; then
+        if [ -f /etc/udev/rules.d/70-pico.rules ] || id -nG | grep -qwE 'dialout|uucp'; then
+            ok "permission to talk to the Pico over USB"
+        else
+            warn "you may not have permission to talk to the Pico over USB. Fix it once with:"
+            say "    $(udev_rule_command)"
+        fi
+    fi
+
+    if [ "$missing" = 1 ]; then
+        say ""
+        say "${BOLD}Install what's missing with:${OFF}"
+        if [ "$OS" = Darwin ]; then
+            if [ "$nolibc" = 1 ]; then
+                say "    brew uninstall arm-none-eabi-gcc      ${DIM}(Homebrew's has no C library; Arm's below has)${OFF}"
+            fi
+            mac_install "$xcode"
+        else
+            say "    $(install_command)"
+        fi
+        say "Then run this check again."
+        return 1
+    fi
+    say ""
+    ok "${BOLD}Ready.${OFF} Make a project with the \"Pico: new project\" task."
+}
+
+sdk_version() {
+    local f="$SDK/pico_sdk_version.cmake" a b c
+    a=$(sed -n 's/^[[:space:]]*set(PICO_SDK_VERSION_MAJOR \([0-9]*\)).*/\1/p' "$f" 2>/dev/null)
+    b=$(sed -n 's/^[[:space:]]*set(PICO_SDK_VERSION_MINOR \([0-9]*\)).*/\1/p' "$f" 2>/dev/null)
+    c=$(sed -n 's/^[[:space:]]*set(PICO_SDK_VERSION_REVISION \([0-9]*\)).*/\1/p' "$f" 2>/dev/null)
+    echo "${a:-?}.${b:-?}.${c:-?}"
+}
+
+cmd_sdk() {
+    have git || die "git is missing: run the \"Pico: check this computer\" task first."
+    if [ -f "$SDK/pico_sdk_init.cmake" ]; then
+        ok "The Pico SDK $(sdk_version) is already in $SDK"
+        say "Making sure its libraries are there too…"
+    else
+        say "Downloading the Pico SDK to $SDK (a few hundred MB, a few minutes)…"
+        mkdir -p "$(dirname "$SDK")"
+        git clone --depth 1 -b master https://github.com/raspberrypi/pico-sdk.git "$SDK" || die "Download failed. Check the internet connection and try again."
+    fi
+    git -C "$SDK" submodule update --init --depth 1 || die "Downloading the SDK's libraries failed. Try again."
+    ok "Pico SDK $(sdk_version) is ready in $SDK"
+    if [ -n "${PICO_SDK_PATH:-}" ] || [ "$SDK" = "$HOME/pico/pico-sdk" ]; then :; else
+        say "Projects find it through PICO_SDK_PATH=$SDK"
+    fi
+}
+
+tasks_toml() {
+    cat <<EOF
+# Raspberry Pi Pico tasks, from the Devixar "pico" extension.
+#   Ctrl+F9          build
+#   Shift+F10        build, then put the program on the Pico (flash)
+#   Alt+Shift+F10    all tasks: pick "serial" to see what the Pico prints
+#
+# The commands find the extension's pico script where Devixar keeps it, on
+# Linux and on macOS, so this file works on both.
+
+[[task]]
+name = "build"
+command = '''$(task_command build)'''
+kind = "build"
+
+[[task]]
+name = "flash"
+command = '''$(task_command flash)'''
+kind = "run"
+
+[[task]]
+name = "serial"
+command = '''$(task_command serial)'''
+kind = "other"
+EOF
+}
+
+cmd_tasks() {
+    need_pico_project
+    if [ -f .devixar/tasks.toml ]; then
+        warn ".devixar/tasks.toml exists already; add these tasks to it yourself:"
+        tasks_toml | sed -n '/^\[\[task\]\]/,$p'
+        return
+    fi
+    mkdir -p .devixar
+    tasks_toml > .devixar/tasks.toml
+    ok "Added build, flash and serial tasks in .devixar/tasks.toml"
+}
+
+cmd_new() {
+    local name="${1:-}" template="${2:-}" dir src sources
+    if [ -z "$name" ]; then
+        printf 'Name of the new project (for example star_catcher): '
+        read -r name || exit 1
+    fi
+    name="$(printf '%s' "$name" | LC_ALL=C tr 'A-Z' 'a-z' | LC_ALL=C tr -c 'a-z0-9_\n' '_' | sed 's/^_*//; s/_*$//')"
+    [ -n "$name" ] || die "The project needs a name made of letters, digits or _."
+    case "$name" in [0-9]*) name="p_$name" ;; esac
+    dir="$PROJECTS/$name"
+    [ -e "$dir" ] && die "$dir exists already: choose another name."
+    if [ -z "$template" ]; then
+        say "What should it start with?"
+        say "  1) blink: the LED blinks and printf talks to the computer"
+        say "  2) game:  Star Catcher from Byte Quest, with the screen, buttons and buzzer kit"
+        printf 'Choose 1 or 2 [1]: '
+        read -r template || exit 1
+    fi
+    case "$template" in ''|1|blink) template=blink ;; 2|game) template=game ;;
+        *) die "There is no template \"$template\": choose blink or game." ;; esac
+
+    src="$REAL_DIR/templates/$template"
+    mkdir -p "$dir/.devixar"
+    for f in "$src"/*.c "$src"/*.h; do [ -e "$f" ] && cp "$f" "$dir/"; done
+    sources="$(cd "$dir" && ls ./*.c | sed 's|^\./||' | tr '\n' ' ' | sed 's/ $//')"
+    sed -e "s/@NAME@/$name/g" -e "s/@SOURCES@/$sources/" -e "s/@LIBS@/$(cat "$src/libs")/" \
+        "$REAL_DIR/templates/CMakeLists.txt.in" > "$dir/CMakeLists.txt"
+    (cd "$dir" && tasks_toml > .devixar/tasks.toml)
+    printf 'build/\n' > "$dir/.gitignore"
+    ok "Made $dir ($template)"
+    if [ ! -f "$SDK/pico_sdk_init.cmake" ]; then
+        warn "There's no Pico SDK yet: run the \"Pico: get the SDK\" task before building."
+    fi
+    say "In it: Shift+F10 builds and puts it on the Pico, and the \"serial\" task shows what it prints."
+    if have devixar; then
+        ok "Opening it in Devixar…"
+        devixar "$dir" >/dev/null 2>&1 || say "Open the folder in Devixar: $dir"
+    else
+        say "Open the folder in Devixar: $dir"
+    fi
+}
+
+board_in_cmakelists() {
+    sed -n 's/^[[:space:]]*set([[:space:]]*PICO_BOARD[[:space:]]\{1,\}\([A-Za-z0-9_]*\).*/\1/p' CMakeLists.txt | head -n 1
+}
+
+cmd_build() {
+    need_pico_project
+    have cmake || die "cmake is missing: run the \"Pico: check this computer\" task."
+    local gcc
+    gcc="$(arm_gcc)"
+    [ -n "$gcc" ] || die "The Arm compiler (arm-none-eabi-gcc) is missing: run the \"Pico: check this computer\" task."
+    # The SDK finds a compiler that isn't on PATH through PICO_TOOLCHAIN_PATH.
+    have arm-none-eabi-gcc || export PICO_TOOLCHAIN_PATH="${gcc%/bin/arm-none-eabi-gcc}"
+    if [ -z "${PICO_SDK_PATH:-}" ] && [ ! -f "$SDK/pico_sdk_init.cmake" ] && ! grep -q 'PICO_SDK_FETCH_FROM_GIT' CMakeLists.txt; then
+        die "There's no Pico SDK in $SDK: run the \"Pico: get the SDK\" task."
+    fi
+    local board cached args=()
+    board="$(board_in_cmakelists)"
+    if [ -n "$board" ]; then
+        args+=("-DPICO_BOARD=$board")
+        cached="$(sed -n 's/^PICO_BOARD:[A-Z]*=//p' build/CMakeCache.txt 2>/dev/null)"
+        if [ -n "$cached" ] && [ "$cached" != "$board" ]; then
+            say "The board changed from $cached to $board: starting the build over."
+            rm -f build/CMakeCache.txt
+            rm -rf build/CMakeFiles
+        fi
+    fi
+    [ -n "${PICO_SDK_PATH:-}" ] || [ ! -f "$SDK/pico_sdk_init.cmake" ] || args+=("-DPICO_SDK_PATH=$SDK")
+    if [ ! -f build/CMakeCache.txt ]; then
+        say "Setting up the build${board:+ for $board} (the first time takes a minute or two)…"
+    fi
+    mkdir -p build
+    # ${args[@]+...}: bash 3.2 (macOS) calls an empty array unset under set -u.
+    cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ${args[@]+"${args[@]}"} >build/.configure.log 2>&1 \
+        || { cat build/.configure.log; die "Setting up the build failed: read the messages above."; }
+    cmake --build build --parallel || die "The build failed: the first error above is the one to fix."
+    local uf2
+    uf2="$(newest_uf2)"
+    [ -n "$uf2" ] || die "The build finished but made no .uf2 file: does CMakeLists.txt have pico_add_extra_outputs()?"
+    ok "Built $uf2 ($(( $(wc -c <"$uf2") / 1024 )) KB)"
+}
+
+newest_uf2() { ls -t build/*.uf2 2>/dev/null | head -n 1; }
+
+# A mounted Pico in BOOTSEL mode: a drive with INFO_UF2.TXT on it.
+find_drive() {
+    local d me="${USER:-$(id -un)}"
+    for d in ${PICO_DRIVE:-} /run/media/"$me"/* /media/"$me"/* /media/* /mnt/* /Volumes/*; do
+        if [ -f "$d/INFO_UF2.TXT" ] && [ -w "$d" ]; then echo "$d"; return 0; fi
+    done
+    return 1
+}
+
+# A Pico in BOOTSEL mode that the desktop didn't mount by itself.
+mount_drive() {
+    have udisksctl || return 1
+    local dev
+    for dev in /dev/disk/by-label/RPI-RP2 /dev/disk/by-label/RP2350; do
+        [ -e "$dev" ] && udisksctl mount -b "$dev" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+find_picotool() {
+    if have picotool; then command -v picotool; return; fi
+    find build/_deps -maxdepth 3 -type f -name picotool -perm -u+x 2>/dev/null | head -n 1
+}
+
+copy_to() {
+    local err
+    say "Copying $(basename "$1") to the Pico…"
+    # On macOS without extended attributes (-X): the Pico's drive can't keep
+    # them, and newer macOS versions fail the copy over it.
+    if [ "$OS" = Darwin ]; then err="$(cp -X "$1" "$2/" 2>&1)"; else err="$(cp "$1" "$2/" 2>&1)"; fi
+    if [ $? = 0 ]; then sync; ok "${BOLD}Done!${OFF} The Pico restarts and runs your program."; return 0; fi
+    # The Pico restarts as soon as it has the whole program, and its drive
+    # can go away before cp has finished tidying up: that's a success.
+    sleep 1
+    if [ ! -f "$2/INFO_UF2.TXT" ]; then ok "${BOLD}Done!${OFF} The Pico restarts and runs your program."; return 0; fi
+    [ -n "$err" ] && say "$err"
+    die "Copying to $2 failed."
+}
+
+cmd_flash() {
+    cmd_build || exit 1
+    local uf2 drive tool waited=0
+    uf2="$(newest_uf2)"
+    if drive="$(find_drive)"; then copy_to "$uf2" "$drive"; return; fi
+    if mount_drive && drive="$(find_drive)"; then copy_to "$uf2" "$drive"; return; fi
+    tool="$(find_picotool)"
+    if [ -n "$tool" ] && "$tool" load -x -f "$uf2" >/dev/null 2>&1; then
+        ok "${BOLD}Done!${OFF} The Pico restarts and runs your program."
+        return
+    fi
+    say ""
+    say "${BOLD}Hold the white BOOTSEL button on the Pico, plug in the USB cable, then let go.${OFF}"
+    say "${DIM}(If it's plugged in already: unplug it first.) Waiting for the Pico…${OFF}"
+    while [ "$waited" -lt 240 ]; do
+        sleep 0.5
+        waited=$((waited + 1))
+        if drive="$(find_drive)" || { mount_drive && drive="$(find_drive)"; }; then
+            copy_to "$uf2" "$drive"
+            return
+        fi
+    done
+    die "No Pico showed up in 2 minutes. Is the cable a data cable? Some only charge."
+}
+
+# The Pico's serial port while it runs a program with USB printf.
+find_port() {
+    local p v
+    for p in /dev/ttyACM*; do
+        [ -e "$p" ] || continue
+        v="$(cat "/sys/class/tty/$(basename "$p")/device/../idVendor" 2>/dev/null)"
+        if [ "$v" = "$RP_VENDOR" ]; then echo "$p"; return 0; fi
+    done
+    for p in /dev/cu.usbmodem*; do
+        [ -e "$p" ] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+
+cmd_serial() {
+    local port said=0
+    say "${DIM}Showing what the Pico prints. It reconnects by itself after you flash. Ctrl+C stops.${OFF}"
+    while true; do
+        if ! port="$(find_port)"; then
+            if [ "$said" = 0 ]; then say "${DIM}Waiting for the Pico… (it needs a program that calls stdio_init_all())${OFF}"; said=1; fi
+            sleep 0.5
+            continue
+        fi
+        if [ ! -r "$port" ] || [ ! -w "$port" ]; then
+            if [ "$OS" = Linux ]; then
+                bad "No permission to read $port. Fix it once with this command, then unplug and plug in the Pico:"
+                say "    $(udev_rule_command)"
+            else
+                bad "No permission to read $port."
+            fi
+            exit 1
+        fi
+        say "${GREEN}── connected to $port ──${OFF}"
+        { stty raw -echo 2>/dev/null; cat; } <"$port" 2>/dev/null
+        say "${YELLOW}── the Pico went away (restarting or unplugged) ──${OFF}"
+        said=0
+        sleep 0.5
+    done
+}
+
+# The product ids (decimal) of Raspberry Pi USB devices (vendor 0x2e8a =
+# 11914) in macOS's `ioreg -p IOUSB -l` listing: 3 (RP2040) and 15 (RP2350)
+# are a Pico in BOOTSEL mode.
+rp_usb_products() {
+    awk -v vendor=11914 '
+        /\+-o / { if (v == vendor) print p; v = ""; p = "" }
+        /"idVendor" = / { v = $NF }
+        /"idProduct" = / { p = $NF }
+        END { if (v == vendor) print p }'
+}
+
+# One line for Devixar's status bar, only in Pico projects.
+cmd_status() {
+    is_pico_project || return 0
+    local d v p
+    if [ "$OS" = Darwin ] && have ioreg; then
+        case " $(ioreg -p IOUSB -l -w0 2>/dev/null | rp_usb_products | tr '\n' ' ')" in
+            " ") echo "Pico: not plugged in" ;;
+            *" 3 "*|*" 15 "*) echo "Pico: ready to flash" ;;
+            *) echo "Pico: connected" ;;
+        esac
+        return 0
+    fi
+    if [ -d /sys/bus/usb/devices ]; then
+        for d in /sys/bus/usb/devices/*; do
+            v="$(cat "$d/idVendor" 2>/dev/null)" || continue
+            [ "$v" = "$RP_VENDOR" ] || continue
+            p="$(cat "$d/idProduct" 2>/dev/null)"
+            case "$p" in
+                0003|000f) echo "Pico: ready to flash" ;;
+                *) echo "Pico: connected" ;;
+            esac
+            return 0
+        done
+        echo "Pico: not plugged in"
+        return 0
+    fi
+    if find_drive >/dev/null; then echo "Pico: ready to flash"
+    elif find_port >/dev/null; then echo "Pico: connected"
+    else echo "Pico: not plugged in"; fi
+}
+
+case "${1:-}" in
+    doctor) cmd_doctor ;;
+    sdk) cmd_sdk ;;
+    new) shift; cmd_new "$@" ;;
+    tasks) cmd_tasks ;;
+    build) cmd_build ;;
+    flash) cmd_flash ;;
+    serial) cmd_serial ;;
+    status) cmd_status ;;
+    *) sed -n '2,18s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 2 ;;
+esac

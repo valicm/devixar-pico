@@ -1,0 +1,68 @@
+# Raspberry Pi Pico for Devixar: make, build and flash Pico projects in C,
+# and see what the Pico prints. The tasks run the `pico` script in this
+# folder; see the README.
+
+name = "pico"
+description = "Raspberry Pi Pico in C: new projects, build, flash, serial output, and the Pico's state in the status bar."
+help = """
+Run the task "Pico: check this computer": it says what to install (cmake, the Arm compiler arm-none-eabi-gcc) and how. Then "Pico: get the SDK" downloads the Pico SDK to ~/pico/pico-sdk.
+"""
+
+# Devixar keeps extensions in ~/.config/devixar/extensions on Linux and in
+# ~/Library/Application Support/devixar/extensions on macOS. The commands
+# look in both through sh, so they work from bash, zsh or fish.
+# Each project made by "Pico: new project" gets its own build, flash and
+# serial tasks in .devixar/tasks.toml (Ctrl+F9 and Shift+F10 use them).
+
+[[task]]
+name = "Pico: check this computer"
+command = '''sh -c 'for d in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/Library/Application Support"; do x="$d/devixar/extensions/pico/pico"; [ -x "$x" ] && exec "$x" "$@"; done; echo "Devixar has no pico extension: install it in Settings, Extensions." >&2; exit 127' pico doctor'''
+
+[[task]]
+name = "Pico: get the SDK"
+command = '''sh -c 'for d in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/Library/Application Support"; do x="$d/devixar/extensions/pico/pico"; [ -x "$x" ] && exec "$x" "$@"; done; echo "Devixar has no pico extension: install it in Settings, Extensions." >&2; exit 127' pico sdk'''
+
+[[task]]
+name = "Pico: new project"
+command = '''sh -c 'for d in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/Library/Application Support"; do x="$d/devixar/extensions/pico/pico"; [ -x "$x" ] && exec "$x" "$@"; done; echo "Devixar has no pico extension: install it in Settings, Extensions." >&2; exit 127' pico new'''
+
+[[task]]
+name = "Pico: add tasks to this project"
+command = '''sh -c 'for d in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/Library/Application Support"; do x="$d/devixar/extensions/pico/pico"; [ -x "$x" ] && exec "$x" "$@"; done; echo "Devixar has no pico extension: install it in Settings, Extensions." >&2; exit 127' pico tasks'''
+
+[[task]]
+name = "Pico: flash"
+command = '''sh -c 'for d in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/Library/Application Support"; do x="$d/devixar/extensions/pico/pico"; [ -x "$x" ] && exec "$x" "$@"; done; echo "Devixar has no pico extension: install it in Settings, Extensions." >&2; exit 127' pico flash'''
+
+[[task]]
+name = "Pico: serial monitor"
+command = '''sh -c 'for d in "${XDG_CONFIG_HOME:-$HOME/.config}" "$HOME/Library/Application Support"; do x="$d/devixar/extensions/pico/pico"; [ -x "$x" ] && exec "$x" "$@"; done; echo "Devixar has no pico extension: install it in Settings, Extensions." >&2; exit 127' pico serial'''
+
+# clangd learns the Pico's compiler (its headers and target) from
+# build/compile_commands.json, so the editor shows the same errors as the
+# build. **/arm-none-eabi-* matches the Arm compiler wherever it is:
+# /usr/bin, /opt/homebrew/bin, or /Applications/ArmGNUToolchain/VERSION/
+# arm-none-eabi/bin on macOS. The other drivers are the system's own
+# compilers, for other C projects; the "rpi" extension declares the same
+# servers. The second server is Homebrew's clangd on macOS, which
+# "brew install llvm" doesn't put on PATH.
+[[language]]
+id = "c"
+servers = [
+    { command = "clangd", args = ["--query-driver=**/arm-none-eabi-*,/usr/bin/cc,/usr/bin/c++,/usr/bin/gcc*,/usr/bin/g++*,/usr/bin/clang*,/Library/Developer/CommandLineTools/usr/bin/*"], install = ["sudo dnf install clang-tools-extra", "sudo apt install clangd", "sudo pacman -S clang", "brew install llvm"], install_help = "on macOS: brew install llvm" },
+    { command = "/opt/homebrew/opt/llvm/bin/clangd", args = ["--query-driver=**/arm-none-eabi-*,/usr/bin/cc,/usr/bin/c++,/usr/bin/gcc*,/usr/bin/g++*,/usr/bin/clang*,/Library/Developer/CommandLineTools/usr/bin/*"], install = "brew install llvm" },
+]
+
+[[language]]
+id = "cpp"
+servers = [
+    { command = "clangd", args = ["--query-driver=**/arm-none-eabi-*,/usr/bin/cc,/usr/bin/c++,/usr/bin/gcc*,/usr/bin/g++*,/usr/bin/clang*,/Library/Developer/CommandLineTools/usr/bin/*"], install = ["sudo dnf install clang-tools-extra", "sudo apt install clangd", "sudo pacman -S clang", "brew install llvm"], install_help = "on macOS: brew install llvm" },
+    { command = "/opt/homebrew/opt/llvm/bin/clangd", args = ["--query-driver=**/arm-none-eabi-*,/usr/bin/cc,/usr/bin/c++,/usr/bin/gcc*,/usr/bin/g++*,/usr/bin/clang*,/Library/Developer/CommandLineTools/usr/bin/*"], install = "brew install llvm" },
+]
+
+# In a Pico project: whether the Pico is plugged in, and whether it's in
+# BOOTSEL mode, ready to take a program. Nothing in other projects.
+[[status]]
+command = "./pico status"
+every = "10s"
+tooltip = "Raspberry Pi Pico"
